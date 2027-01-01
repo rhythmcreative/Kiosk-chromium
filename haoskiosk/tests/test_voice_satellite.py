@@ -17,6 +17,7 @@ def _kiosk(**attrs):
     kiosk.zoom_level = 100
     kiosk.browser_language = ""
     kiosk.onscreen_keyboard = False
+    kiosk.browser_refresh = 0
     kiosk.voice_satellite = True
     kiosk.voice_satellite_entity = ""
     kiosk.ha_url_base = "http://localhost:8123"
