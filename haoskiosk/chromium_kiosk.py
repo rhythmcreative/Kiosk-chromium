@@ -60,6 +60,9 @@ PROFILE_DIR = "/root/.config/chromium-kiosk"
 
 HARD_RELOAD_FREQ = 10   # Every Nth periodic refresh also bypasses cache (mirrors old userconf.lua)
 MAX_LOAD_FAILURES = 5   # Consecutive main-document load failures before restarting Chromium
+ERROR_PAGE_RETRY_INTERVAL = 10  # Seconds between attempts while HA can't be reached (e.g. HA is restarting)
+# Nothing wrong with Chromium itself in these cases, so they don't count towards MAX_LOAD_FAILURES
+UNREACHABLE_ERRORS = ("net::ERR_CONNECTION_", "net::ERR_ADDRESS_UNREACHABLE", "net::ERR_NAME_NOT_RESOLVED", "net::ERR_TIMED_OUT")
 CDP_READY_TIMEOUT = 20  # Seconds to wait for Chromium's CDP endpoint to come up
 GRACEFUL_STOP_TIMEOUT = 5  # Seconds to wait for SIGTERM before SIGKILL
 DBUS_SEND_TIMEOUT = 5  # Seconds to wait for a dbus-send call (e.g. Onboard hide) before killing it
@@ -237,6 +240,7 @@ class ChromiumKiosk:
         # hooks) - kept here so nothing relies solely on asyncio.create_task()'s internal weak
         # reference, which per asyncio's own docs can let an in-flight task be garbage-collected.
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._error_retry_task: asyncio.Task[Any] | None = None
         self._restart_lock = asyncio.Lock()
         self._restart_timestamps: list[float] = []
         self._force_software_gl = False  # Set once hardware GL is observed to crash post-startup
@@ -407,7 +411,10 @@ class ChromiumKiosk:
     # ------------------------------------------------------------------ #
     def _build_args(self, gl_mode: str) -> list[str]:
         args = [
-            f"--app={self._current_url}",
+            # Start blank: the real URL is only loaded once _connect_cdp() is listening. Otherwise a
+            # fast HA login page finishes navigating before "Page.frameNavigated" is subscribed, and
+            # the auto-login is never triggered.
+            "--app=about:blank",
             "--kiosk",
             "--no-sandbox",                 # Required: Chromium refuses to run sandboxed as root in-container
             "--disable-dev-shm-usage",      # Avoid renderer crashes from a small /dev/shm in containers
@@ -875,7 +882,10 @@ class ChromiumKiosk:
     # CDP session setup
     # ------------------------------------------------------------------ #
     async def _connect_cdp(self) -> None:
+        target_url = self._current_url  # Remember it: events below overwrite self._current_url
         self.conn = await CDPConnection.connect(DEFAULT_CDP_HOST, DEFAULT_CDP_PORT)
+        # Needed for Inspector.targetCrashed (renderer crash, see _on_target_crashed)
+        await self.conn.send("Inspector.enable")
         await self.conn.send("Page.enable")
         await self.conn.send("Network.enable")
         await self.conn.send("Runtime.enable")
@@ -929,6 +939,10 @@ class ChromiumKiosk:
         self.conn.on("Page.frameNavigated", self._on_frame_navigated)
         self.conn.on("Page.loadEventFired", self._on_load_event)
         self.conn.on("Network.loadingFailed", self._on_loading_failed)
+        self.conn.on("Inspector.targetCrashed", self._on_target_crashed)
+
+        self._current_url = target_url
+        await self.navigate(target_url)
 
         # Log Chromium's own authoritative GPU status right away - the same data chrome://gpu
         # reads from - so it shows up automatically in the add-on log without needing a separate
@@ -1086,11 +1100,42 @@ class ChromiumKiosk:
         # localStorage settings on every reload would silently clobber changes the user
         # made by hand in the HA frontend since the kiosk started. Settings are (re)applied
         # once per browser session (i.e. per explicit 'navigate()' call or Chromium restart).
-        self._current_url = frame.get("url", "")
+        url = frame.get("url", "")
+        if url.startswith("chrome-error:"):
+            # Error page (e.g. HA restarting). Keep the URL we actually want - otherwise a browser
+            # restart would reopen the error page itself and never get back to the dashboard.
+            if self._error_retry_task is None or self._error_retry_task.done():
+                self._error_retry_task = self._spawn(self._retry_error_page())
+            return
+        self._cancel_error_retry()
+        self._current_url = url
 
         auth_prefix = self.ha_url_base + "/auth/authorize?response_type=code"
         if self._current_url.startswith(auth_prefix):
             self._spawn(self._do_auto_login())
+
+    def _cancel_error_retry(self) -> None:
+        if self._error_retry_task is not None:
+            self._error_retry_task.cancel()
+            self._error_retry_task = None
+
+    async def _retry_error_page(self) -> None:
+        """Keep trying to load the wanted page while Chromium shows an error page. Chromium retries by
+        itself too, but backs off to several minutes, so the kiosk would stay on the error page long
+        after HA is back. Cancelled by _on_frame_navigated as soon as a real page is shown."""
+        while not self._stopping:
+            await asyncio.sleep(ERROR_PAGE_RETRY_INTERVAL)
+            if self.conn is None or self._restart_lock.locked():
+                continue
+            await self.navigate(self._current_url)
+
+    def _on_target_crashed(self, _params: dict[str, Any]) -> None:
+        """The page's renderer process died ("Aw, Snap!"). Chromium itself and its CDP endpoint stay
+        up in this case, so neither _watch_process_exit nor _health_check_loop would ever notice."""
+        if self._stopping:
+            return
+        logger.error("Page renderer crashed: %s", self._current_url)
+        self._spawn(self._restart_browser("page renderer crashed"))
 
     def _on_load_event(self, _params: dict[str, Any]) -> None:
         self._consecutive_failures = 0
@@ -1098,6 +1143,9 @@ class ChromiumKiosk:
 
     def _on_loading_failed(self, params: dict[str, Any]) -> None:
         if params.get("type") != "Document" or params.get("canceled"):
+            return
+        if str(params.get("errorText", "")).startswith(UNREACHABLE_ERRORS):
+            logger.warning("Page not reachable, retrying: %s [%s]", self._current_url, params.get("errorText"))
             return
         self._consecutive_failures += 1
         logger.warning("Page load failed (%d/%d): %s [%s]",

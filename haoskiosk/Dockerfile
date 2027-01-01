@@ -101,4 +101,9 @@ RUN chmod a+x /run.sh
 COPY mouse_touch_inputs.py gesture_commands.json /
 COPY rest_server.py cdp_client.py chromium_kiosk.py /
 
+# Checked inside the container, so it also works with the default rest_ip 127.0.0.1. If the add-on's
+# "Watchdog" switch is on, the Supervisor restarts it once Docker reports it as unhealthy.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
+    CMD curl -fs -o /dev/null "http://$(jq -r '.rest_ip' /data/options.json):$(jq -r '.rest_port' /data/options.json)/health"
+
 CMD ["/run.sh"]

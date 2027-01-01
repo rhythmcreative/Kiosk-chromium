@@ -29,11 +29,9 @@ auth_api: true
 audio: true
 usb: true
 
-# Supervisor health check: because /health lives on the REST port (default 8080) and this
-# add-on runs with host_network, point the watchdog at [HOST]:[PORT:8080]. If your REST
-# server binds only to 127.0.0.1 and the Supervisor probes from a different source address,
-# the check may not reach it - in that case either set rest_ip to 0.0.0.0 or remove this.
-watchdog: "http://[HOST]:[PORT:8080]/health"
+# No "watchdog:" URL here on purpose: with host_network the Supervisor probes it from outside, but
+# the REST server listens on 127.0.0.1 by default. The probe always failed and the Supervisor
+# restarted a healthy add-on every ~4 minutes. See HEALTHCHECK in the Dockerfile instead.
 
 ulimits:
   nofile:
